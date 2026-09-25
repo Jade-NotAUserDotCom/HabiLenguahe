@@ -1,5 +1,5 @@
 import { useState } from "react";
-import Camera from "./components/camera";
+import Camera from "./components/Camera";
 import TranslationResult from "./components/TranslationResult";
 import TranslateButton from "./components/TranslateButton";
 import "./App.css";
