@@ -5,27 +5,63 @@ import {
 
 let handLandmarker: HandLandmarker | null = null;
 
+let handLandmarkerPromise:
+  | Promise<HandLandmarker>
+  | null = null;
+
 export async function createHandLandmarker() {
   if (handLandmarker) {
     return handLandmarker;
   }
 
-  const vision = await FilesetResolver.forVisionTasks(
-    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm"
-  );
+  if (handLandmarkerPromise) {
+    return handLandmarkerPromise;
+  }
 
-  handLandmarker = await HandLandmarker.createFromOptions(
-    vision,
-    {
-      baseOptions: {
-        modelAssetPath: "/models/hand_landmarker.task",
-      },
+  handLandmarkerPromise = (async () => {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.0.1/wasm"
+    );
 
-      runningMode: "VIDEO",
+    const landmarker =
+      await HandLandmarker.createFromOptions(
+        vision,
+        {
+          baseOptions: {
+            modelAssetPath:
+              "/models/hand_landmarker.task",
+          },
 
-      numHands: 2,
-    }
-  );
+          runningMode: "VIDEO",
 
-  return handLandmarker;
+          numHands: 2,
+
+          minHandDetectionConfidence: 0.5,
+
+          minHandPresenceConfidence: 0.5,
+
+          minTrackingConfidence: 0.5,
+        }
+      );
+
+    handLandmarker = landmarker;
+
+    return landmarker;
+  })();
+
+  try {
+    return await handLandmarkerPromise;
+  } catch (error) {
+    handLandmarkerPromise = null;
+    throw error;
+  }
+}
+
+export function closeHandLandmarker() {
+  if (handLandmarker) {
+    handLandmarker.close();
+    handLandmarker = null;
+  }
+
+  handLandmarkerPromise = null;
 }
