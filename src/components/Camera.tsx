@@ -1,62 +1,156 @@
+
 import { useEffect, useRef, useState } from "react";
-import {
-  DrawingUtils,
-  HandLandmarker,
-} from "@mediapipe/tasks-vision";
+import { HandLandmarker } from "@mediapipe/tasks-vision";
 
 import {
   createHandLandmarker,
   closeHandLandmarker,
 } from "../utils/handLandmarker";
 
-function Camera() {
+type CameraProps = {
+  captureRequest: number;
+  onSequenceCaptured: (sequence: number[][]) => void;
+};
+
+const REQUIRED_FRAMES = 60;
+const FEATURES_PER_FRAME = 128;
+
+function Camera({
+  captureRequest,
+  onSequenceCaptured,
+}: CameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const handLandmarkerRef = useRef<HandLandmarker | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const animationFrameRef = useRef<number | null>(null);
 
-  const canvasRef =
-    useRef<HTMLCanvasElement | null>(null);
+  const captureActiveRef = useRef(false);
+  const capturedFramesRef = useRef<number[][]>([]);
+  const onSequenceCapturedRef = useRef(onSequenceCaptured);
 
-  const handLandmarkerRef =
-    useRef<HandLandmarker | null>(null);
+  const [cameraError, setCameraError] = useState("");
+  const [isLoading, setIsLoading] = useState(true);
+  const [handTrackingError, setHandTrackingError] = useState("");
+  const [captureProgress, setCaptureProgress] = useState(0);
+  const [captureMessage, setCaptureMessage] = useState("");
 
-  const streamRef =
-    useRef<MediaStream | null>(null);
-
-  const animationFrameRef =
-    useRef<number | null>(null);
+  useEffect(() => {
+    onSequenceCapturedRef.current = onSequenceCaptured;
+  }, [onSequenceCaptured]);
 
   /*
-   * Used to prevent the console from being
-   * flooded with landmark data every frame.
+   * Start a new capture whenever App.tsx
+   * increments captureRequest.
    */
-  const lastLoggedTimeRef =
-    useRef<number>(0);
+  useEffect(() => {
+    if (captureRequest === 0) return;
 
-  const [cameraError, setCameraError] =
-    useState("");
+    if (!handLandmarkerRef.current) {
+      setCaptureMessage("Hand tracking is not ready yet.");
+      return;
+    }
 
-  const [isLoading, setIsLoading] =
-    useState(true);
+    capturedFramesRef.current = [];
+    captureActiveRef.current = true;
 
-  const [handTrackingError, setHandTrackingError] =
-    useState("");
+    setCaptureProgress(0);
+    setCaptureMessage("Capturing frames...");
+  }, [captureRequest]);
 
-  const [handDetected, setHandDetected] =
-    useState(false);
+  /*
+   * Convert MediaPipe results into the same
+   * 128-feature format used by Python.
+   */
+  const createFeatureFrame = (
+    results: ReturnType<HandLandmarker["detectForVideo"]>
+  ): number[] => {
+    const handData: number[][] = [
+      Array(63).fill(0),
+      Array(63).fill(0),
+    ];
 
+    const handPresence = [0, 0];
+    const unassignedHands: number[][] = [];
+
+    for (
+      let handIndex = 0;
+      handIndex < results.landmarks.length;
+      handIndex++
+    ) {
+      const landmarks = results.landmarks[handIndex];
+
+      const handedness =
+        results.handedness?.[handIndex]?.[0]
+          ?.categoryName?.trim().toLowerCase() ?? "unknown";
+
+      let targetSlot: number | null = null;
+
+      if (handedness === "left") {
+        targetSlot = 0;
+      } else if (handedness === "right") {
+        targetSlot = 1;
+      }
+
+      const coordinates: number[] = [];
+
+      for (const landmark of landmarks) {
+        coordinates.push(
+          landmark.x,
+          landmark.y,
+          landmark.z
+        );
+      }
+
+      if (
+        targetSlot !== null &&
+        handPresence[targetSlot] === 0
+      ) {
+        handData[targetSlot] = coordinates;
+        handPresence[targetSlot] = 1;
+      } else {
+        unassignedHands.push(coordinates);
+      }
+    }
+
+    // Assign unknown or duplicate labels
+    // to the next available hand slot.
+    for (const coordinates of unassignedHands) {
+      for (let slot = 0; slot < 2; slot++) {
+        if (handPresence[slot] === 0) {
+          handData[slot] = coordinates;
+          handPresence[slot] = 1;
+          break;
+        }
+      }
+    }
+
+    const features = [
+      ...handData[0],
+      ...handData[1],
+      ...handPresence,
+    ];
+
+    if (features.length !== FEATURES_PER_FRAME) {
+      throw new Error(
+        `Expected ${FEATURES_PER_FRAME} features, received ${features.length}.`
+      );
+    }
+
+    return features;
+  };
+
+  /*
+   * Initialize the camera and MediaPipe.
+   */
   useEffect(() => {
     let isMounted = true;
 
     const startCamera = async () => {
       try {
         setIsLoading(true);
-
         setCameraError("");
         setHandTrackingError("");
 
-        /*
-         * STEP 1:
-         * Start the camera.
-         */
         const stream =
           await navigator.mediaDevices.getUserMedia({
             video: true,
@@ -64,10 +158,7 @@ function Camera() {
           });
 
         if (!isMounted) {
-          stream
-            .getTracks()
-            .forEach((track) => track.stop());
-
+          stream.getTracks().forEach((track) => track.stop());
           return;
         }
 
@@ -76,54 +167,34 @@ function Camera() {
         const video = videoRef.current;
 
         if (!video) {
-          throw new Error(
-            "Video element is not available."
-          );
+          throw new Error("Video element is not available.");
         }
 
         video.srcObject = stream;
-
         await video.play();
 
-        /*
-         * STEP 2:
-         * Load MediaPipe.
-         */
         let handLandmarker: HandLandmarker;
 
         try {
-          handLandmarker =
-            await createHandLandmarker();
+          handLandmarker = await createHandLandmarker();
         } catch (error) {
-          console.error(
-            "MediaPipe initialization error:",
-            error
-          );
+          console.error("MediaPipe initialization error:", error);
 
           if (isMounted) {
             setHandTrackingError(
               "Hand tracking could not be loaded, but the camera is still working."
             );
-
             setIsLoading(false);
           }
 
           return;
         }
 
-        if (!isMounted) {
-          return;
-        }
+        if (!isMounted) return;
 
-        handLandmarkerRef.current =
-          handLandmarker;
-
+        handLandmarkerRef.current = handLandmarker;
         setIsLoading(false);
 
-        /*
-         * STEP 3:
-         * Begin hand detection.
-         */
         detectHands();
       } catch (error) {
         console.error("Camera error:", error);
@@ -132,31 +203,21 @@ function Camera() {
           setCameraError(
             "Unable to access the camera. Please allow camera permission."
           );
-
           setIsLoading(false);
         }
       }
     };
 
+    /*
+     * Detect hands internally without drawing
+     * landmarks or connectors on the camera.
+     */
     const detectHands = () => {
       const video = videoRef.current;
+      const handLandmarker = handLandmarkerRef.current;
 
-      const canvas = canvasRef.current;
+      if (!video || !handLandmarker) return;
 
-      const handLandmarker =
-        handLandmarkerRef.current;
-
-      if (
-        !video ||
-        !canvas ||
-        !handLandmarker
-      ) {
-        return;
-      }
-
-      /*
-       * Wait until the video has usable dimensions.
-       */
       if (
         video.readyState < 2 ||
         video.videoWidth === 0 ||
@@ -164,123 +225,57 @@ function Camera() {
       ) {
         animationFrameRef.current =
           requestAnimationFrame(detectHands);
-
         return;
       }
-
-      /*
-       * Match canvas resolution to video resolution.
-       */
-      if (
-        canvas.width !== video.videoWidth ||
-        canvas.height !== video.videoHeight
-      ) {
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-      }
-
-      const ctx = canvas.getContext("2d");
-
-      if (!ctx) {
-        return;
-      }
-
-      /*
-       * Clear the previous frame.
-       */
-      ctx.clearRect(
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      );
 
       try {
-        /*
-         * Detect the hands in the current frame.
-         */
-        const results =
-          handLandmarker.detectForVideo(
-            video,
-            performance.now()
-          );
+        const results = handLandmarker.detectForVideo(
+          video,
+          performance.now()
+        );
 
         /*
-         * Check whether MediaPipe detected
-         * at least one hand.
+         * Capture one feature row per processed video frame.
+         * Frames without detected hands are also included.
          */
-        if (
-          results.landmarks &&
-          results.landmarks.length > 0
-        ) {
-          setHandDetected(true);
+        if (captureActiveRef.current) {
+          const featureFrame = createFeatureFrame(results);
 
-          /*
-           * Draw the landmarks.
-           */
-          const drawingUtils =
-            new DrawingUtils(ctx);
+          capturedFramesRef.current.push(featureFrame);
 
-          for (const landmarks of results.landmarks) {
-            drawingUtils.drawConnectors(
-              landmarks,
-              HandLandmarker.HAND_CONNECTIONS,
-              {
-                color: "#00FF00",
-                lineWidth: 4,
-              }
+          const frameCount = capturedFramesRef.current.length;
+          setCaptureProgress(frameCount);
+
+          if (frameCount >= REQUIRED_FRAMES) {
+            captureActiveRef.current = false;
+
+            const sequence = capturedFramesRef.current.slice(
+              0,
+              REQUIRED_FRAMES
             );
 
-            drawingUtils.drawLandmarks(
-              landmarks,
-              {
-                color: "#FF0000",
-                lineWidth: 2,
-              }
-            );
+            console.log("Captured sequence:", {
+              frames: sequence.length,
+              featuresPerFrame: sequence[0]?.length,
+              totalFeatures:
+                sequence.length * (sequence[0]?.length ?? 0),
+            });
+
+            setCaptureMessage("Capture complete!");
+
+            onSequenceCapturedRef.current(sequence);
           }
-
-          /*
-           * Log landmark coordinates approximately
-           * once every second.
-           */
-          const currentTime =
-            performance.now();
-
-          if (
-            currentTime -
-              lastLoggedTimeRef.current >=
-            1000
-          ) {
-            lastLoggedTimeRef.current =
-              currentTime;
-
-            const firstHand =
-              results.landmarks[0];
-
-            console.log(
-              "Detected hand landmarks:",
-              firstHand
-            );
-
-            console.log(
-              "Number of landmarks:",
-              firstHand.length
-            );
-          }
-        } else {
-          setHandDetected(false);
         }
       } catch (error) {
-        console.error(
-          "Hand detection error:",
-          error
-        );
+        console.error("Hand detection or capture error:", error);
+
+        if (captureActiveRef.current) {
+          captureActiveRef.current = false;
+          capturedFramesRef.current = [];
+          setCaptureMessage("Capture failed. Please try again.");
+        }
       }
 
-      /*
-       * Continue detecting the next frame.
-       */
       animationFrameRef.current =
         requestAnimationFrame(detectHands);
     };
@@ -290,20 +285,12 @@ function Camera() {
     return () => {
       isMounted = false;
 
-      /*
-       * Stop animation loop.
-       */
-      if (
-        animationFrameRef.current !== null
-      ) {
-        cancelAnimationFrame(
-          animationFrameRef.current
-        );
+      captureActiveRef.current = false;
+
+      if (animationFrameRef.current !== null) {
+        cancelAnimationFrame(animationFrameRef.current);
       }
 
-      /*
-       * Stop camera.
-       */
       if (streamRef.current) {
         streamRef.current
           .getTracks()
@@ -312,11 +299,7 @@ function Camera() {
         streamRef.current = null;
       }
 
-      /*
-       * Close MediaPipe.
-       */
       handLandmarkerRef.current = null;
-
       closeHandLandmarker();
     };
   }, []);
@@ -337,16 +320,9 @@ function Camera() {
             className="camera-video"
           />
 
-          <canvas
-            ref={canvasRef}
-            className="camera-canvas"
-          />
-
           {isLoading && (
             <div className="camera-status">
-              <p>
-                Loading camera and hand tracking...
-              </p>
+              <p>Loading camera and hand tracking...</p>
             </div>
           )}
 
@@ -356,13 +332,19 @@ function Camera() {
             </div>
           )}
 
-          {!isLoading &&
-            !handTrackingError &&
-            handDetected && (
-              <div className="camera-status camera-status-detected">
-                <p>Hand detected</p>
-              </div>
-            )}
+          {captureActiveRef.current && (
+            <div className="camera-status">
+              <p>
+                Capturing: {captureProgress}/{REQUIRED_FRAMES}
+              </p>
+            </div>
+          )}
+
+          {captureMessage && (
+            <div className="camera-status">
+              <p>{captureMessage}</p>
+            </div>
+          )}
         </>
       )}
     </div>
