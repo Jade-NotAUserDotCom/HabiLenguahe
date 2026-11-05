@@ -1,5 +1,5 @@
-
 from pathlib import Path
+import csv
 
 import numpy as np
 import torch
@@ -10,20 +10,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 
-# ============================================================
-# HabiLenguahe - LSTM Prediction API
-# ============================================================
-
-# 1. Configuration
-
 PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_PATH = PROJECT_DIR / "models" / "lstm_deployment.pt"
+LABELS_PATH = PROJECT_DIR / "dataset" / "labels.csv"
 
 INPUT_SIZE = 128
 HIDDEN_SIZE = 128
 NUM_LAYERS = 2
 NUM_CLASSES = 11
-
 REQUIRED_FRAMES = 60
 
 DEVICE = torch.device(
@@ -31,24 +25,58 @@ DEVICE = torch.device(
 )
 
 
-# 2. Sign labels from the FSL-105 labels.csv
+def load_labels():
+    if not LABELS_PATH.exists():
+        raise FileNotFoundError(
+            f"Labels file not found: {LABELS_PATH}"
+        )
 
-SIGN_LABELS = {
-    0: "GOOD MORNING",
-    1: "GOOD AFTERNOON",
-    2: "GOOD EVENING",
-    3: "HELLO",
-    4: "HOW ARE YOU",
-    5: "IM FINE",
-    6: "NICE TO MEET YOU",
-    7: "THANK YOU",
-    8: "YOURE WELCOME",
-    9: "SEE YOU TOMORROW",
-    10: "UNDERSTAND",
-}
+    labels = {}
+
+    with open(LABELS_PATH, "r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+
+        required_columns = {"id", "label", "category"}
+
+        if not required_columns.issubset(reader.fieldnames or []):
+            raise ValueError(
+                "labels.csv must contain id, label, and category columns."
+            )
+
+        for row in reader:
+            class_id = int(row["id"])
+            label = row["label"].strip()
+            category = row["category"].strip()
+
+            if class_id in labels:
+                raise ValueError(
+                    f"Duplicate class ID found: {class_id}"
+                )
+
+            if not label or not category:
+                raise ValueError(
+                    f"Missing label or category for class ID {class_id}."
+                )
+
+            labels[class_id] = {
+                "label": label,
+                "category": category
+            }
+
+    required_ids = set(range(NUM_CLASSES))
+
+    if not required_ids.issubset(labels.keys()):
+        missing_ids = sorted(required_ids - labels.keys())
+
+        raise ValueError(
+            f"Missing labels for model classes: {missing_ids}"
+        )
+
+    return labels
 
 
-# 3. Define the exact training architecture
+SIGN_LABELS = load_labels()
+
 
 class FSL_LSTM(nn.Module):
 
@@ -72,13 +100,10 @@ class FSL_LSTM(nn.Module):
 
     def forward(self, x):
         output, (hidden, cell) = self.lstm(x)
-
         final_hidden = hidden[-1]
 
         return self.classifier(final_hidden)
 
-
-# 4. Load the trained model and normalization data
 
 if not MODEL_PATH.exists():
     raise FileNotFoundError(
@@ -102,11 +127,7 @@ if (
     )
 
 model = FSL_LSTM().to(DEVICE)
-
-model.load_state_dict(
-    checkpoint["model_state_dict"]
-)
-
+model.load_state_dict(checkpoint["model_state_dict"])
 model.eval()
 
 mean = torch.tensor(
@@ -122,11 +143,10 @@ std = torch.tensor(
 )
 
 print("HabiLenguahe model loaded successfully.")
+print("Labels loaded:", len(SIGN_LABELS))
 print("Model:", MODEL_PATH)
 print("Device:", DEVICE)
 
-
-# 5. Create FastAPI application
 
 app = FastAPI(
     title="HabiLenguahe API",
@@ -146,13 +166,9 @@ app.add_middleware(
 )
 
 
-# 6. Define incoming request format
-
 class PredictionRequest(BaseModel):
     sequence: list[list[float]]
 
-
-# 7. Health check endpoint
 
 @app.get("/")
 def home():
@@ -163,8 +179,6 @@ def home():
     }
 
 
-# 8. Prediction endpoint
-
 @app.post("/predict")
 def predict(request: PredictionRequest):
 
@@ -174,57 +188,45 @@ def predict(request: PredictionRequest):
             dtype=np.float32
         )
 
-        # Validate sequence dimensions.
-        if sequence.shape != (
-            REQUIRED_FRAMES,
-            INPUT_SIZE
-        ):
+        if sequence.shape != (REQUIRED_FRAMES, INPUT_SIZE):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Expected shape "
-                    f"({REQUIRED_FRAMES}, {INPUT_SIZE}), "
+                    f"Expected shape ({REQUIRED_FRAMES}, {INPUT_SIZE}), "
                     f"received {sequence.shape}."
                 )
             )
 
-        # Reject invalid numeric values.
         if not np.isfinite(sequence).all():
             raise HTTPException(
                 status_code=400,
                 detail="Sequence contains invalid numeric values."
             )
 
-        # Add batch dimension: (1, 60, 128).
         inputs = torch.tensor(
             sequence,
             dtype=torch.float32,
             device=DEVICE
         ).unsqueeze(0)
 
-        # Apply the same normalization used during training.
         inputs = (inputs - mean) / std
 
-        # Run model inference.
         with torch.no_grad():
             outputs = model(inputs)
-
-            probabilities = torch.softmax(
-                outputs,
-                dim=1
-            )
-
+            probabilities = torch.softmax(outputs, dim=1)
             confidence, predicted_class = torch.max(
                 probabilities,
                 dim=1
             )
 
         class_id = int(predicted_class.item())
+        predicted_label = SIGN_LABELS[class_id]
 
         return {
             "success": True,
             "class_id": class_id,
-            "label": SIGN_LABELS[class_id],
+            "label": predicted_label["label"],
+            "category": predicted_label["category"],
             "confidence": float(confidence.item()),
         }
 
